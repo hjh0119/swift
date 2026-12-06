@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib.metadata
 import math
 import os
 import torch
@@ -215,8 +216,18 @@ class ModelLoader(BaseModelLoader):
         else:
             model_kwargs['torch_dtype'] = self.torch_dtype
         if version.parse(transformers.__version__) >= version.parse('5.25'):
-            # TODO: remove it when modelscope_hub release
-            model_kwargs['use_kernels'] = False
+            try:
+                modelscope_hub_version = version.parse(importlib.metadata.version('modelscope-hub'))
+            except importlib.metadata.PackageNotFoundError:
+                modelscope_hub_version = None
+            if modelscope_hub_version is not None and modelscope_hub_version >= version.parse('0.7.3'):
+                try:
+                    from modelscope_hub.kernels import patch_kernels_hub
+                    patch_kernels_hub()
+                except ImportError:
+                    model_kwargs['use_kernels'] = False
+            else:
+                model_kwargs['use_kernels'] = False
         _patch_awq_compat(model_info)
 
     def _postprocess_config(self, config):
