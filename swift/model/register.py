@@ -215,10 +215,6 @@ class ModelLoader(BaseModelLoader):
         else:
             model_kwargs['torch_dtype'] = self.torch_dtype
         if version.parse(transformers.__version__) >= version.parse('5.25'):
-            # transformers>=5.25 enables Hub kernels by default. Kernel loading performs a Hub
-            # round-trip plus a publisher trust check, so a failed check aborts model loading
-            # instead of falling back. modelscope-hub>=0.7.3 routes those calls to ModelScope;
-            # on older/missing versions keep kernels disabled.
             try:
                 from modelscope_hub.kernels import patch_kernels_hub
                 patch_kernels_hub()
