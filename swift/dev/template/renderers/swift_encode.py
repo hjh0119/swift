@@ -1,7 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from typing import TYPE_CHECKING
 
-from ..utils import Context, ContextType, merge_query_messages, split_rounds
+from ..utils import Context, ContextType, split_rounds
 
 if TYPE_CHECKING:
     from ..base import Template
@@ -136,14 +136,7 @@ def render_swift(template: 'Template', inputs: 'StdTemplateInputs'):
     if template_meta.auto_add_bos and sep_token:
         res_context_list.append(sep_token)
         res_context_types.append(ContextType.SUFFIX)
-    paired_messages = []
-    for query_messages, response_message in rounds:
-        paired_messages.append(merge_query_messages(query_messages))
-        paired_messages.append(response_message if response_message is not None else {
-            'role': 'assistant',
-            'content': None
-        })
-    res_context_list, loss_scale_list = template.loss_scale(res_context_list, res_context_types, paired_messages,
+    res_context_list, loss_scale_list = template.loss_scale(res_context_list, res_context_types, rounds,
                                                             **inputs.extra_kwargs)
     if template.is_training:
         answer_len = len(extra_context_list) + bool(response is not None)

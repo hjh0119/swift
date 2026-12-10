@@ -44,6 +44,7 @@ from .constant import TemplateCapability
 from .conventions import NO_SHIFT_TASK_TYPES
 from .inputs import (SampleInput, StdTemplateInputs, TemplateInputs, kto_sample_from_row, normalize_sample,
                      preference_sample_from_row)
+from .loss_scale import build_supervision
 from .media import _check_path, load_audio, load_batch, load_image, rescale_image
 from .output import AgentToolParser, OutputCodec
 from .processor import Processor, ProcessorMixin
@@ -113,7 +114,7 @@ class Template(ProcessorMixin, TwinkleTemplate):
     multimodal_graph_adapter = None
     jinja_enable_thinking_key = 'enable_thinking'
     model_accepts_loss_kwargs: Optional[bool] = None
-
+    frame_template: bool = False
     is_encoder_decoder = False
 
     def __init__(
@@ -356,10 +357,9 @@ class Template(ProcessorMixin, TwinkleTemplate):
 
     @property
     def loss_scale(self):
-        from .loss_scale import get_loss_scale
-
         if self._loss_scale not in self._loss_scale_cache:
-            self._loss_scale_cache[self._loss_scale] = get_loss_scale(self._loss_scale)
+            self._loss_scale_cache[self._loss_scale] = build_supervision(
+                frame_template=self.frame_template, loss_scale=self._loss_scale)
         return self._loss_scale_cache[self._loss_scale]
 
     @property

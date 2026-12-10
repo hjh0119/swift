@@ -1261,7 +1261,7 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             context_list += turn
             context_types += [ContextType.OTHER] * len(turn)
 
-        synthetic: List[Dict[str, Any]] = []
+        rounds = []
         answer_len = 0
         for message in messages:
             if message['role'] != 'assistant':
@@ -1271,7 +1271,7 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             head, tail = message.pop('_head'), message.pop('_tail')
             context_list += head
             context_types += [ContextType.OTHER] * len(head)
-            synthetic += [{'role': 'user', 'content': ''}, message]
+            rounds.append(([{'role': 'user', 'content': ''}], message))
             context_list.append(message['content'])
             context_types.append(ContextType.RESPONSE)
             context_list += tail
@@ -1284,7 +1284,7 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             context_types += [ContextType.OTHER] * len(opener)
             answer_len = 0
 
-        context_list, loss_scale_list = self.loss_scale(context_list, context_types, synthetic, **inputs.extra_kwargs)
+        context_list, loss_scale_list = self.loss_scale(context_list, context_types, rounds, **inputs.extra_kwargs)
         return context_list, loss_scale_list, answer_len
 
     def replace_tag(self, media_type, index, inputs):

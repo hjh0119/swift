@@ -3,7 +3,7 @@ import json
 import os
 from typing import List, Literal, Optional, Tuple
 
-from ..utils import ContextType, Messages, get_last_user_round
+from ..utils import ContextType, Message, Messages, merge_query_messages
 from .utils import calculate_loss_scale
 
 ALL_BASE_STRATEGY = ['default', 'last_round', 'all']
@@ -28,37 +28,41 @@ class LossScale:
         """Split one context into (parts, weights); the base keeps it whole at weight 1."""
         return [context], [1.0]
 
-    def __call__(self, context_list: List[str], context_types: List[ContextType], messages: Messages,
-                 **kwargs) -> Tuple[List[str], List[float]]:
+    def __call__(self, context_list: list[str], context_types: list[ContextType],
+                 rounds: list[tuple[Messages, Message | None]], **kwargs) -> tuple[list[str], list[float]]:
         """Weigh the rendered conversation; returns ``(contexts, weights)`` aligned 1:1.
 
-        A RESPONSE segment maps to ``messages[2 * i + 1]`` (strict query/response pairs), whose
+        A RESPONSE segment maps to one ``(query_messages, response_message)`` round, whose
         per-message ``loss`` / ``loss_scale`` override the strategy: ``loss=1`` forces training,
         ``loss=0`` forces masking, ``None`` defers to ``base_strategy``. Segments may split.
         """
         res_context_list = []
         res_loss_scale = []
-        i = 0
-        last_user_round = get_last_user_round(messages)
+        round_idx = 0
+        last_round_idx = len(rounds) - 1
         for context, context_type in zip(context_list, context_types):
-            is_last_round = 2 * i >= last_user_round
+            is_last_round = round_idx >= last_round_idx
             query, loss, loss_scale = None, None, None
             if context_type == ContextType.RESPONSE:
-                if 2 * i + 1 >= len(messages):
+                if round_idx >= len(rounds):
                     raise ValueError(
-                        'More response contexts than assistant messages: one round can carry exactly one '
+                        'More response contexts than rounds: one round can carry exactly one '
                         '`{{RESPONSE}}`; render multiple frames (thinking/text/tool) as one response string '
                         'instead of several contexts.')
-                query = messages[2 * i]['content']
+                query_messages, response_message = rounds[round_idx]
+                if response_message is None:
+                    raise ValueError(f'Response context has no assistant message at round {round_idx}.')
+                query = merge_query_messages(query_messages)['content']
                 # Currently, we only support applying loss/mask to the response part.
-                loss = messages[2 * i + 1].get('loss')
-                loss_scale = messages[2 * i + 1].get('loss_scale')
-                if context != messages[2 * i + 1]['content']:
+                loss = response_message.get('loss')
+                loss_scale = response_message.get('loss_scale')
+                if context != response_message['content']:
                     # Not an assert: it would vanish under `python -O`, letting a mispaired
                     # context/weight through unweighed.
-                    raise ValueError(f'Loss-scale context pairing broke at turn {i}: rendered {context!r} does not '
-                                     f"match the message it was weighed against ({messages[2 * i + 1]['content']!r}).")
-                i += 1
+                    raise ValueError(
+                        f'Loss-scale context pairing broke at turn {round_idx}: rendered {context!r} does not '
+                        f"match the message it was weighed against ({response_message['content']!r}).")
+                round_idx += 1
             if not isinstance(context, list) or (len(context) > 0 and isinstance(context[0], int)):
                 context = [context]
             for j in range(len(context)):
