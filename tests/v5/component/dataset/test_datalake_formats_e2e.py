@@ -187,7 +187,7 @@ def test_orc_rows_encode_to_input_ids(tmp_path):
     train, _ = load_dataset([path])
     processor = get_model_processor(MODEL, load_model=False, model_type=MODEL_TYPE)[1]
     template = get_template(processor, template_type='qwen2_5', max_length=8192)
-    template.set_mode('train')
+    template.mode = 'train'
 
     ds = SwiftDataset(train, template, load_from_cache_file=False)
     assert len(ds) == len(ROWS)

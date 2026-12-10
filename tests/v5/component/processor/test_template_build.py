@@ -33,7 +33,7 @@ def _legacy(processor, mode='train'):
     from swift.template import get_template
 
     legacy = get_template(processor, template_type='qwen2_5', max_length=256)
-    legacy.set_mode(mode)
+    legacy.mode = mode
     return legacy
 
 
@@ -47,6 +47,21 @@ def test_train_encode_is_legacy_plus_next_token_shift(template, processor):
     legacy_encoded = _legacy(processor).encode({'messages': copy.deepcopy(MSGS)})
     assert list(encoded['input_ids']) == list(legacy_encoded['input_ids'])
     assert list(encoded['labels']) == list(legacy_encoded['labels'])[1:] + [-100]
+
+
+def test_legacy_collator_lives_outside_template(template):
+    from swift.dev.processor import TemplateCollator
+
+    rows = [
+        template.encode({'messages': copy.deepcopy(MSGS)}, return_length=True),
+        template.encode({'messages': copy.deepcopy(MSGS)}, return_length=True),
+    ]
+    batch = TemplateCollator(template).collate(rows, padding_to=max(len(row['input_ids']) for row in rows) + 2)
+
+    assert not hasattr(template, 'data_collator')
+    assert batch['input_ids'].shape[0] == 2
+    assert batch['input_ids'].shape == batch['labels'].shape == batch['attention_mask'].shape
+    assert batch['input_ids'].shape[1] == max(len(row['input_ids']) for row in rows) + 2
 
 
 def test_intents_map_to_legacy_modes_without_mutating_the_template(template, processor):

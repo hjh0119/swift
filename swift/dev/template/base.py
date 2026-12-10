@@ -11,7 +11,6 @@ import re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -42,16 +41,15 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Literal,
 
 from .constant import TemplateCapability
 from .conventions import NO_SHIFT_TASK_TYPES
-from .inputs import (SampleInput, StdTemplateInputs, TemplateInputs, kto_sample_from_row, normalize_sample,
-                     preference_sample_from_row)
+from .inputs import SampleInput, StdTemplateInputs, TemplateInputs, normalize_sample
 from .loss_scale import build_supervision
 from .media import _check_path, load_audio, load_batch, load_image, rescale_image
 from .output import AgentToolParser, OutputCodec
 from .processor import Processor, ProcessorMixin
 from .renderers import swift_encode
 from .runtime import get_env_args, get_logger, retry_decorator
-from .utils import (Context, ContextType, StopWordsCriteria, fetch_one, findall, merge_query_messages, split_rounds,
-                    split_str_parts_by)
+from .tasks import encode_task
+from .utils import (Context, ContextType, StopWordsCriteria, fetch_one, findall, split_rounds, split_str_parts_by)
 
 logger = get_logger()
 if TYPE_CHECKING:
@@ -654,148 +652,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
         else:
             return model
 
-    def _rlhf_encode(self, inputs: TemplateInputs, check_rejected=True) -> Dict[str, Any]:
-        chosen = inputs.chosen
-        margin = chosen.margin
-        chosen_encoded = self._encode_truncated(chosen)
-        if inputs.rejected is None:
-            if check_rejected:
-                raise ValueError('inputs.rejected is None')
-            rejected_encoded = {}
-        else:
-            rejected_encoded = self._encode_truncated(inputs.rejected)
-
-        encoded = {}
-        for prefix in ['chosen', 'rejected']:
-            data = locals()[f'{prefix}_encoded']
-            for k, v in data.items():
-                encoded[f'{prefix}_{k}'] = v
-        if margin is not None:
-            encoded['margin'] = float(margin)
-        return encoded
-
-    def _kto_encode(self, inputs: TemplateInputs) -> Dict[str, Any]:
-        encoded = self._rlhf_encode(inputs, check_rejected=False)
-        encoded['label'] = bool(inputs.chosen.label)
-        return encoded
-
-    def _embedding_encode(self, inputs: TemplateInputs) -> Dict[str, Any]:
-        _encoded = {}
-        labels = []
-
-        if self.is_training:
-            anchor = inputs.chosen
-            anchor_encoded = self._encode_truncated(anchor)
-            for key in anchor_encoded:
-                _encoded[f'anchor_{key}'] = anchor_encoded[key]
-            positive = inputs.positive
-            if isinstance(positive, list):
-                if not positive:
-                    raise ValueError('An embedding row has an empty `positive` list: the positive leg '
-                                     'is required (labels default to 1.0 off it), so encoding cannot '
-                                     'proceed. Provide at least one positive message pair.')
-                positive = positive[0]
-            positive_encoded = self._encode_truncated(positive)
-            for key in positive_encoded:
-                _encoded[f'positive_{key}'] = positive_encoded[key]
-            labels.append(float(inputs.chosen.label) if inputs.chosen.label is not None else 1.0)
-
-            _all_negative_keys = set()
-            for idx, negative in enumerate(inputs.negative):
-                _tmp_negative_keys = set()  # used to fill in missing keys
-                negative_encoded = self._encode_truncated(negative)
-                for key in negative_encoded:
-                    negative_key = f'negative_{key}'
-                    _all_negative_keys.add(negative_key)
-                    _tmp_negative_keys.add(negative_key)
-                    if negative_key not in _encoded:
-                        _encoded[negative_key] = [None] * idx
-                    _encoded[negative_key].append(negative_encoded[key])
-                for miss_key in _all_negative_keys - _tmp_negative_keys:
-                    _encoded[miss_key].append(None)
-                labels.append(0.0)
-
-            _encoded['labels'] = labels
-        else:
-            anchor = inputs.chosen
-            _encoded = self._encode_truncated(anchor)
-            _encoded.pop('labels', None)
-        return _encoded
-
-    def _reranker_encode(self, inputs: TemplateInputs) -> Dict[str, Any]:
-        if self.is_training:
-            chosen = inputs.chosen
-            instruction = chosen.system
-
-            _encoded = defaultdict(list)
-            labels = []
-
-            for positive in inputs.positive:
-                if instruction is not None and positive.system is None:
-                    positive.system = instruction
-                positive.messages = chosen.messages + positive.messages
-                positive.images = chosen.images + positive.images
-                positive.audios = chosen.audios + positive.audios
-                positive.videos = chosen.videos + positive.videos
-                positive_encoded = self._encode_truncated(positive)
-                labels.append(1)
-                for key in positive_encoded:
-                    _encoded[key].append(positive_encoded[key])
-
-            for negative in inputs.negative:
-                if instruction is not None and negative.system is None:
-                    negative.system = instruction
-                negative.messages = chosen.messages + negative.messages
-                negative.images = chosen.images + negative.images
-                negative.audios = chosen.audios + negative.audios
-                negative.videos = chosen.videos + negative.videos
-                negative_encoded = self._encode_truncated(negative)
-                labels.append(0)
-                for key in negative_encoded:
-                    _encoded[key].append(negative_encoded[key])
-
-            _encoded['labels'] = labels
-        else:
-            anchor = inputs.chosen
-            _encoded = self._encode_truncated(anchor)
-            _encoded.pop('labels', None)
-        return _encoded
-
-    def _seq_cls_encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
-        encoded = self._encode_truncated(inputs)
-        if inputs.label is not None:
-            labels = inputs.label
-            problem_type = self.config.problem_type
-            if problem_type == 'single_label_classification':
-                labels = int(labels)
-            elif problem_type == 'multi_label_classification' and isinstance(labels, (list, tuple)):
-                # The generic batcher stacks per-sample values verbatim, so the multi-label
-                # ONE-HOT must exist at encode time (raw index lists would stack wrong).
-                one_hot = [0.0] * self.config.num_labels
-                for index in labels:
-                    one_hot[int(index)] = 1.0
-                labels = one_hot
-            encoded['labels'] = labels
-        return encoded
-
-    def _decision_encode(self, inputs: TemplateInputs) -> Dict[str, Any]:
-        """Encode one decision row: the family ``_encode`` output plus its training targets.
-
-        Per-question gold distributions stay in ``target_probs`` until collate flattens them
-        into the ``[total_q, max_opt]`` ``labels`` tensor the ScoringHead losses consume.
-        """
-        chosen = inputs.chosen
-        encoded = self._encode_truncated(chosen)
-        if self.is_training:
-            target_probs = chosen.extra_kwargs.get('target_probs')
-            if target_probs is None:
-                # Reject at encode time where the row is identifiable; an all-unlabeled batch
-                # would otherwise omit labels and fail later at loss construction.
-                raise ValueError('decision training rows need `target_probs` (the per-question gold '
-                                 'distributions); this row carries none. Label the row, or run it as inference.')
-            encoded['target_probs'] = target_probs
-        return encoded
-
     def encode(
         self,
         sample=None,
@@ -812,8 +668,8 @@ class Template(ProcessorMixin, TwinkleTemplate):
         ``PreferenceSample`` and ``KTOSample`` select preference encoding; a raw row carrying
         ``rejected_*`` columns still encodes its chosen conversation only.
 
-        ``add_generation_prompt`` is a shorthand: True -> INFER, None/False -> TRAIN. A legacy
-        ``set_mode('rlhf' | 'kto')`` turns a raw paired row into the corresponding sample type.
+        ``add_generation_prompt`` is a shorthand: True -> INFER, None/False -> TRAIN. Preference
+        and KTO rows must be passed as ``PreferenceSample`` / ``KTOSample``.
         """
         sample = self._encode_argument(sample, kwargs)
         if isinstance(sample, dict) and self._get_trajectory_keys(sample, False):
@@ -828,22 +684,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
                                      f'for {type(self).__name__}')
         if kwargs:
             raise TypeError(f'encode accepts no extra keyword arguments, got {sorted(kwargs)}')
-        sample = normalize_sample(sample)
-        legacy_preference = False
-        if getattr(self, '_legacy_mode', None) in ('rlhf', 'kto') and intent is None and isinstance(sample, dict):
-            legacy_mode = self._legacy_mode
-            # A dict carrying ``label`` under kto mode is a KTO row too, so plain KTO rows
-            # encode to the KTO schema instead of falling through to TRAIN and dropping the label.
-            if ('rejected_response' in sample or 'rejected_messages' in sample
-                    or (legacy_mode == 'kto' and 'label' in sample)):
-                if 'rejected_response' in sample:
-                    # Do NOT run the rejected_response compat here first: _split_inputs captures
-                    # has_rejected_messages before it, which lets rejected inherit chosen's media.
-                    sample = copy_trajectory(sample)
-                sample = preference_sample_from_row(sample) if legacy_mode == 'rlhf' else kto_sample_from_row(sample)
-                legacy_preference = True
-        elif getattr(self, '_legacy_mode', None) in ('infer', 'transformers') and intent is None:
-            intent = INFER
         sample = normalize_sample(sample)
         source = (
             copy_trajectory(sample) if isinstance(sample, dict) else
@@ -878,14 +718,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
             if not intent.with_labels:
                 raise ValueError(f'A preference sample encodes only under a labelled intent, got {intent}.')
             result = self._encode_preference(sample, mode=preference_mode, return_length=return_length, public=public)
-            if legacy_preference:
-                # Legacy callers (dataset preprocessors, the preference encoder) read flat chosen_*/rejected_* keys.
-                flat = {}
-                for side in ('chosen', 'rejected'):
-                    if result.get(side):
-                        flat.update({f'{side}_{key}': value for key, value in result[side].items()})
-                flat.update({key: value for key, value in result.items() if key not in ('chosen', 'rejected')})
-                return flat
             return result
         if not intent.add_generation_prompt and not intent.expand_media:
             if isinstance(sample, dict):
@@ -1128,7 +960,7 @@ class Template(ProcessorMixin, TwinkleTemplate):
 
     def _encode_preference(
         self,
-        sample: Union[Dict[str, Any], TemplateInputs],
+        sample: TemplateInputs,
         *,
         mode: Literal['rlhf', 'kto'] = 'rlhf',
         return_length: bool = False,
@@ -1141,40 +973,45 @@ class Template(ProcessorMixin, TwinkleTemplate):
                 name: self._public_conversation(getattr(sample, name))
                 for name in ('chosen', 'rejected') if getattr(sample, name, None) is not None
             }
-        with _rendering(mode):
-            encoded = self._encode_sample(sample, return_length=return_length)
-        result: Dict[str, Any] = {}
-        for prefix in ('chosen', 'rejected'):
-            side = {k[len(prefix) + 1:]: v for k, v in encoded.items() if k.startswith(prefix + '_')}
-            if side.get('input_ids') is None:
-                result[prefix] = None
-                continue
-            source = public[prefix]
-            finalized = self._finalize(side, TRAIN)
+
+        def encode_side(conversation, source):
+            with _rendering('train'):
+                encoded = self._encode_sample(
+                    TemplateInputs(chosen=conversation), return_length=return_length)
+            if self.task_type == 'seq_cls':
+                encoded.pop('labels', None)
+                encoded.pop('loss_scale', None)
+            finalized = self._finalize(encoded, TRAIN)
             if return_length:
                 finalized['lengths'] = [finalized['length']]
-            result[prefix] = preserve_trajectory(source, finalized)
-            original_ids = result[prefix].pop('_original_input_ids', None)
-            kept = result[prefix].pop('_kept_token_indices', None)
+            row = preserve_trajectory(source, finalized)
+            original_ids = row.pop('_original_input_ids', None)
+            kept = row.pop('_kept_token_indices', None)
             if original_ids is not None:
 
                 def render_prefix(messages):
-                    row = copy_trajectory(source)
-                    row['messages'] = messages
+                    prefix = copy_trajectory(source)
+                    prefix['messages'] = messages
                     with _rendering('train'):
-                        return self.replace(max_length=None)._encode_sample(row)['input_ids']
+                        return self.replace(max_length=None)._encode_sample(prefix)['input_ids']
 
-                result[prefix]['messages'] = project_sliced_messages(
+                row['messages'] = project_sliced_messages(
                     source.get('messages') or [],
                     original_ids,
                     kept,
                     render_prefix=render_prefix,
                     decode=lambda values: self.tokenizer.decode(values, skip_special_tokens=True))
-            result[prefix].pop('engine_input_ids', None)
-            result[prefix].pop('reasoning_started', None)
-        if result['chosen'] is None:
-            raise ValueError('preference row did not encode a chosen sequence.')
-        result.update({k: v for k, v in encoded.items() if not k.startswith(('chosen_', 'rejected_'))})
+            row.pop('engine_input_ids', None)
+            row.pop('reasoning_started', None)
+            return row
+
+        result = {'chosen': encode_side(sample.chosen, public['chosen'])}
+        result['rejected'] = (
+            encode_side(sample.rejected, public['rejected']) if sample.rejected is not None else None)
+        if mode == 'kto':
+            result['label'] = bool(sample.chosen.label)
+        if sample.chosen.margin is not None:
+            result['margin'] = float(sample.chosen.margin)
         return result
 
     def _media_token_ids(self) -> Dict[str, int]:
@@ -1327,7 +1164,7 @@ class Template(ProcessorMixin, TwinkleTemplate):
     @torch.inference_mode()
     @retry_decorator(3)
     def _encode_sample(self, inputs: Union[TemplateInputs, Dict[str, Any]], return_length: bool = False):
-        """Legacy ``encode``: dispatch on ``task_type`` x the render mode of the enclosing call.
+        """Encode one normalized input through the task encoder and common row post-processing.
 
         Returns:
             return {'input_ids': List[int], 'labels': Optional[List[int]], ...}
@@ -1341,31 +1178,7 @@ class Template(ProcessorMixin, TwinkleTemplate):
         assert isinstance(inputs, TemplateInputs)
 
         chosen = inputs.chosen
-        if self.task_type == 'causal_lm':
-            if self.mode in {'train', 'transformers', 'vllm', 'lmdeploy', 'sglang'}:
-                encoded = self._encode_truncated(chosen)
-            elif self.mode == 'rlhf':
-                encoded = self._rlhf_encode(inputs)
-            elif self.mode == 'kto':
-                encoded = self._kto_encode(inputs)
-        elif self.task_type == 'seq_cls':
-            if self.mode == 'rlhf':
-                encoded = self._rlhf_encode(inputs)
-                for prefix in ['chosen', 'rejected']:  # rm
-                    encoded.pop(f'{prefix}_labels', None)
-                    encoded.pop(f'{prefix}_loss_scale', None)
-            else:
-                encoded = self._seq_cls_encode(chosen)
-        elif self.task_type == 'prm':
-            encoded = self._encode_truncated(chosen)
-        elif self.task_type == 'embedding':
-            encoded = self._embedding_encode(inputs)
-        elif self.task_type in {'reranker', 'generative_reranker'}:
-            encoded = self._reranker_encode(inputs)
-        elif self.task_type == 'decision':
-            encoded = self._decision_encode(inputs)
-        else:
-            raise ValueError(f'task_type: {self.task_type} is not supported.')
+        encoded = encode_task(self, inputs)
 
         # compatible with `--truncation_strategy split`
         batched = encoded
@@ -2304,13 +2117,9 @@ class Template(ProcessorMixin, TwinkleTemplate):
         length = max(lengths)
         return length
 
-    def _encode_for_mode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
-        """Mode dispatch for `_encode_truncated`. A template whose renderer also owns the
-        engine-mode prompt overrides this hook: the engine branch calls `Template._encode`
-        directly, so a subclass `_encode` override alone would be bypassed there."""
+    def _encode_truncated(self, inputs: StdTemplateInputs):
+        self._preprocess_inputs(inputs)
         if self.mode in {'vllm', 'lmdeploy', 'sglang'}:
-            # For multi-modal models, images do not need to be pre processed here
-            # vllm/lmdeploy/sglang will handle the logic
             encoded = Template._encode(self, inputs)
             keys = ['images', 'audios', 'videos']
             if self.mode == 'vllm':
@@ -2321,11 +2130,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
                     encoded[key] = value
         else:
             encoded = self._encode(inputs)
-        return encoded
-
-    def _encode_truncated(self, inputs: StdTemplateInputs):
-        self._preprocess_inputs(inputs)
-        encoded = self._encode_for_mode(inputs)
         input_ids = encoded.get('input_ids')
         labels = encoded.get('labels')
         length = self._get_length(input_ids, labels)
@@ -2527,10 +2331,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
         """Render mode of the enclosing ``encode`` call (``EncodeIntent.render_mode``); read-only."""
         return _RENDER_MODE.get()
 
-    def set_mode(self, mode: str) -> None:
-        """Legacy sticky mode for callers that encode without a per-call ``intent``."""
-        self._legacy_mode = mode
-
     @property
     def is_training(self):
         return self.mode not in {'transformers', 'vllm', 'lmdeploy', 'sglang'}
@@ -2538,50 +2338,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
     @property
     def is_multimodal(self) -> bool:
         return bool(self.media_types)
-
-    def data_collator(self, batch: List[Dict[str, Any]], *, padding_to: Optional[int] = None) -> Dict[str, Any]:
-        """Legacy HF collator, only for export tools driving a raw HF model; training batches through
-        the InputProcessor."""
-        if self.packing and isinstance(batch[0], list):
-            batch = sum(batch, start=[])
-        if self.task_type == 'causal_lm':
-            if self.mode in {'transformers', 'train'}:
-                res = self._data_collator(batch, padding_to=padding_to)
-            elif self.mode == 'rlhf':
-                res = self._rlhf_data_collator(batch, padding_to=padding_to)
-            elif self.mode == 'kto':
-                res = self._kto_data_collator(batch, padding_to=padding_to)
-        elif self.task_type == 'prm':
-            res = self._data_collator(batch, padding_to=padding_to)
-        elif self.task_type == 'seq_cls':
-            if self.mode == 'rlhf':
-                res = self._rlhf_data_collator(batch, padding_to=padding_to)
-            else:
-                res = self._seq_cls_data_collator(batch, padding_to=padding_to)
-        elif self.task_type == 'embedding':
-            res = self._embedding_data_collator(batch, padding_to=padding_to)
-        elif self.task_type in {'reranker', 'generative_reranker'}:
-            res = self._reranker_data_collator(batch, padding_to=padding_to)
-        elif self.task_type == 'decision':
-            res = self._decision_data_collator(batch, padding_to=padding_to)
-        else:
-            raise ValueError(f'task_type: {self.task_type} is not supported.')
-        if not self.remove_unused_columns:
-            extra_kwargs = [b['_extra_kwargs'] for b in batch if b.get('_extra_kwargs') is not None]
-            extra_kwargs = self._rows_to_batched(extra_kwargs)
-            res.update({k: v for k, v in extra_kwargs.items() if k not in res})
-        return res
-
-    @staticmethod
-    def _fetch_inputs_startswith(batch: List[Dict[str, Any]], prefix: str) -> List[Dict[str, Any]]:
-        new_batch = []
-        for inputs in batch:
-            new_inputs = {}
-            for k, v in inputs.items():
-                if k.startswith(prefix):
-                    new_inputs[k[len(prefix):]] = v
-            new_batch.append(new_inputs)
-        return new_batch
 
     @staticmethod
     def _rows_to_batched(rows: List[Dict[str, Any]]) -> Dict[str, List[Any]]:
@@ -2610,202 +2366,6 @@ class Template(ProcessorMixin, TwinkleTemplate):
             if b.get(attr_name) is not None:
                 res.append(torch.as_tensor(b.pop(attr_name)))
         return torch.concat(res, dim=dim) if res else None
-
-    def _rlhf_data_collator(
-        self,
-        batch: List[Dict[str, Any]],
-        *,
-        chosen_prefix: str = 'chosen_',
-        rejected_prefix: str = 'rejected_',
-        padding_to: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        new_batch = []
-        for prefix in [chosen_prefix, rejected_prefix]:
-            new_batch += self._fetch_inputs_startswith(batch, prefix)
-        res = self._data_collator(new_batch, padding_to=padding_to)
-
-        # reward modeling
-        margin = [b['margin'] for b in batch if b.get('margin') is not None]
-        if margin:
-            res['margin'] = torch.tensor(margin, dtype=torch.float)
-
-        return res
-
-    def _kto_data_collator(self, batch: List[Dict[str, Any]], *, padding_to: Optional[int] = None) -> Dict[str, Any]:
-        new_batch = self._fetch_inputs_startswith(batch, 'chosen_')
-        kl_batch = self._fetch_inputs_startswith(batch, 'rejected_')
-
-        res = self._data_collator(new_batch, padding_to=padding_to)
-        if any(kl_batch):
-            kl_res = self._data_collator(kl_batch, padding_to=padding_to)
-        else:
-            kl_res = {}
-        res = {
-            **{
-                f'completion_{k}': v
-                for k, v in res.items()
-            },
-            **{
-                f'KL_completion_{k}': v
-                for k, v in kl_res.items()
-            },
-        }
-        label = [b['label'] for b in batch if b.get('label') is not None]
-        if label:
-            res['label'] = label
-        return res
-
-    def _embedding_data_collator(self,
-                                 batch: List[Dict[str, Any]],
-                                 *,
-                                 padding_to: Optional[int] = None) -> Dict[str, Any]:
-        labels = []
-        new_batch = []
-        for b in batch:
-            if 'input_ids' in b:
-                new_batch += [b]
-            else:
-                keys = [key for key in b.keys() if 'negative' in key]
-                max_neg = None  # number of negative samples
-                for key in keys:
-                    value_list = b[key]
-                    suffix = key[len('negative_'):]
-                    max_neg = len(value_list)
-                    for i, value in enumerate(value_list):
-                        b[f'negative{i}_{suffix}'] = value
-                    b.pop(key)
-
-                indexes = ['anchor_', 'positive_']
-                if max_neg is not None:
-                    for i in range(0, max_neg):
-                        indexes.append(f'negative{i}_')
-                for prefix in indexes:
-                    new_batch += self._fetch_inputs_startswith([b], prefix)
-            labels.extend(b.get('labels', []))
-        res = self._data_collator(new_batch, padding_to=padding_to)
-        if labels:
-            res['labels'] = torch.tensor(labels, dtype=torch.float32)
-        return res
-
-    def _reranker_data_collator(self,
-                                batch: List[Dict[str, Any]],
-                                *,
-                                padding_to: Optional[int] = None) -> Dict[str, Any]:
-        if self.is_training:
-            if not hasattr(self, 'random_state'):
-                # TODO: Move to `__init__`; kept here to avoid cache invalidation caused by template hash changes.
-                self.random_state = np.random.RandomState(42)
-            max_positive_samples = int(os.environ.get('MAX_POSITIVE_SAMPLES', 1))
-            max_negative_samples = int(os.environ.get('MAX_NEGATIVE_SAMPLES', 7))
-            labels_list = []
-            new_batch = []
-            for b in batch:
-                labels = b.pop('labels', None)
-                positive_num = sum(labels)
-                negative_num = len(labels) - positive_num
-                max_positive = min(positive_num, max_positive_samples)
-                max_negative = min(negative_num, max_negative_samples)
-                for i in self.random_state.choice(positive_num, max_positive, replace=False):
-                    new_batch.append(
-                        {key: b[key][i]
-                         for key in b.keys() if isinstance(b[key], list) and b[key][i] is not None})
-                    labels_list.append(1)
-                    for j in self.random_state.choice(negative_num, max_negative, replace=False):
-                        new_batch.append({
-                            key: b[key][j + positive_num]
-                            for key in b.keys() if isinstance(b[key], list) and b[key][j + positive_num] is not None
-                        })
-                        labels_list.append(0)
-            res = self._data_collator(new_batch, padding_to=padding_to)
-            if labels_list:
-                res['labels'] = torch.tensor(labels_list, dtype=torch.long)
-        else:
-            res = self._data_collator(batch, padding_to=padding_to)
-        return res
-
-    def _seq_cls_data_collator(self,
-                               batch: List[Dict[str, Any]],
-                               *,
-                               padding_to: Optional[int] = None) -> Dict[str, Any]:
-        labels = [b.pop('labels') for b in batch if b.get('labels') is not None]
-        res = self._data_collator(batch, padding_to=padding_to)
-        if labels:
-            problem_type = self.config.problem_type
-            if problem_type == 'regression':
-                labels = torch.tensor(labels, dtype=torch.float32)
-            elif problem_type == 'multi_label_classification':
-                one_hot_labels = torch.zeros((len(labels), self.config.num_labels), dtype=torch.float32)
-                for i, label in enumerate(labels):
-                    one_hot_labels[i, label] = 1
-                labels = one_hot_labels
-            else:
-                labels = torch.tensor(labels, dtype=torch.long)
-            res['labels'] = labels
-        return res
-
-    def _decision_data_collator(self,
-                                batch: List[Dict[str, Any]],
-                                *,
-                                padding_to: Optional[int] = None) -> Dict[str, Any]:
-        """Legacy HF-side collator for the decision task type (export tools / raw HF batches).
-
-        The dev training path batches the same flattening through the family's media hooks;
-        this keeps the pre-dev contract for callers handing plain rows to ``data_collator``.
-        """
-        record_metas = [b.pop('decision_meta', None) for b in batch]
-        record_targets = [b.pop('target_probs', None) for b in batch]
-        res = self._data_collator(batch, padding_to=padding_to)
-
-        # -- flatten per-record decision_meta into batched flat lists (len == total_q) --
-        flat: Dict[str, Any] = {
-            'record_index': [],
-            'n_options': [],
-            'kinds': [],
-            'question_spans': [],
-            'option_spans': [],
-            'counts': [],
-        }
-        max_opt = 0
-        for rec_i, meta in enumerate(record_metas):
-            self._extract_extra_decision_meta(meta, rec_i, flat)
-            if meta is None:
-                continue
-            n_options = [int(n) for n in (meta.get('n_options') or [])]
-            nq = len(n_options)
-            flat['counts'].append(nq)
-            flat['record_index'].extend([rec_i] * nq)
-            flat['n_options'].extend(n_options)
-            flat['kinds'].extend(meta.get('kinds') or [])
-            flat['question_spans'].extend(meta.get('question_spans') or [])
-            flat['option_spans'].extend(meta.get('option_spans') or [])
-            if nq:
-                max_opt = max(max_opt, max(n_options))
-        flat['max_opt'] = max_opt
-
-        padding_side = self.padding_side if self.is_training else 'left'
-        flat['left_padding'] = padding_side == 'left'
-        attention_mask = res.get('attention_mask')
-        if isinstance(attention_mask, torch.Tensor):
-            flat['seq_lens'] = attention_mask.sum(dim=-1).tolist()
-        else:
-            flat['seq_lens'] = None
-        res['decision_meta'] = flat
-
-        # -- flatten + pad target_probs into [total_q, max_opt] labels tensor --
-        if not all(t is None for t in record_targets) and max_opt > 0:
-            rows: List[List[float]] = []
-            for targets in record_targets:
-                if targets is None:
-                    continue
-                for q in targets:
-                    row = [0.0] * max_opt
-                    n = min(len(q), max_opt)
-                    row[:n] = [float(x) for x in q[:n]]
-                    rows.append(row)
-            if rows:
-                res['labels'] = torch.tensor(rows, dtype=torch.float32)
-
-        return res
 
     def _extract_extra_decision_meta(self, meta: Optional[Dict[str, Any]], rec_i: int, flat: Dict[str, Any]) -> None:
         """Hook for template-specific decision meta fields; base is a no-op, subclasses flatten

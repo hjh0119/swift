@@ -8,6 +8,10 @@ from datasets import Dataset as HfDataset
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 from unittest.mock import MagicMock, patch
 
+from swift.dev.config import DatasetConfig
+
+ENCODE_CONFIG = DatasetConfig(dataset_num_proc=1, strict=False)
+
 
 def make_mock_template(max_length=2048, truncation_strategy='delete'):
     template = MagicMock()
@@ -73,7 +77,7 @@ class TestEncode:
         from swift.dev.builder.dataset import _encode
         dataset = make_mock_dataset(10)
         template = make_mock_template()
-        result = _encode(dataset, template, mode='lazy', num_proc=1, strict=False)
+        result = _encode(dataset, template, mode='lazy', dataset_config=ENCODE_CONFIG)
         MockLazy.assert_called_once()
         assert result == MockLazy.return_value
 
@@ -86,8 +90,8 @@ class TestEncode:
         MockAddLength.return_value = mock_instance
         dataset = make_mock_dataset(10)
         template = make_mock_template()
-        _encode(dataset, template, mode='eager', num_proc=1, strict=False)
-        MockAddLength.assert_called_once_with(template)
+        _encode(dataset, template, mode='eager', dataset_config=ENCODE_CONFIG)
+        MockAddLength.assert_called_once_with(template, seed=42)
 
     @patch('swift.dev.dataset.MeasurePreprocessor')
     def test_stream_mode_uses_add_length(self, MockAddLength):
@@ -98,8 +102,8 @@ class TestEncode:
         MockAddLength.return_value = mock_instance
         dataset = MagicMock()
         template = make_mock_template()
-        result = _encode(dataset, template, mode='stream', num_proc=1, strict=False)
-        MockAddLength.assert_called_once_with(template)
+        result = _encode(dataset, template, mode='stream', dataset_config=ENCODE_CONFIG)
+        MockAddLength.assert_called_once_with(template, seed=42)
         assert result == mock_result
 
     def test_split_strategy_requires_eager(self):
@@ -107,9 +111,9 @@ class TestEncode:
         dataset = make_mock_dataset(10)
         template = make_mock_template(truncation_strategy='split')
         with pytest.raises(ValueError, match="truncation_strategy='split' requires mode='eager'"):
-            _encode(dataset, template, mode='lazy', num_proc=1, strict=False)
+            _encode(dataset, template, mode='lazy', dataset_config=ENCODE_CONFIG)
         with pytest.raises(ValueError, match="truncation_strategy='split' requires mode='eager'"):
-            _encode(dataset, template, mode='stream', num_proc=1, strict=False)
+            _encode(dataset, template, mode='stream', dataset_config=ENCODE_CONFIG)
 
     @patch('swift.dev.dataset.EncodePreprocessor')
     def test_split_strategy_with_eager_uses_full_encode(self, MockPreprocessor):
@@ -120,8 +124,8 @@ class TestEncode:
         MockPreprocessor.return_value = mock_instance
         dataset = make_mock_dataset(10)
         template = make_mock_template(truncation_strategy='split')
-        _encode(dataset, template, mode='eager', num_proc=1, strict=False)
-        MockPreprocessor.assert_called_once_with(template)
+        _encode(dataset, template, mode='eager', dataset_config=ENCODE_CONFIG)
+        MockPreprocessor.assert_called_once_with(template, seed=42)
 
     @patch('swift.dev.dataset.EncodePreprocessor')
     def test_materialize_uses_full_encode(self, MockPreprocessor):
@@ -133,8 +137,8 @@ class TestEncode:
         MockPreprocessor.return_value = mock_instance
         dataset = make_mock_dataset(10)
         template = make_mock_template()  # default truncation_strategy, NOT 'split'
-        _encode(dataset, template, mode='eager', num_proc=1, strict=False, materialize=True)
-        MockPreprocessor.assert_called_once_with(template)
+        _encode(dataset, template, mode='eager', dataset_config=ENCODE_CONFIG, materialize=True)
+        MockPreprocessor.assert_called_once_with(template, seed=42)
 
     @patch('swift.dev.dataset.MeasurePreprocessor')
     def test_materialize_false_keeps_measure(self, MockMeasure):
@@ -146,8 +150,8 @@ class TestEncode:
         MockMeasure.return_value = mock_instance
         dataset = make_mock_dataset(10)
         template = make_mock_template()
-        _encode(dataset, template, mode='eager', num_proc=1, strict=False, materialize=False)
-        MockMeasure.assert_called_once_with(template)
+        _encode(dataset, template, mode='eager', dataset_config=ENCODE_CONFIG, materialize=False)
+        MockMeasure.assert_called_once_with(template, seed=42)
 
 
 # === TestPack (build_dataset's private pack helper) ===

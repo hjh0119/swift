@@ -5,8 +5,9 @@ from concurrent.futures import Future
 
 class _PairedTemplate:
 
-    def encode(self, row):
-        return {'chosen_input_ids': row.get('chosen_ids', []), 'chosen_labels': list(row.get('chosen_ids', []))}
+    def encode(self, sample, intent=None):
+        chosen = sample.chosen['messages'][-1]['content']
+        return {'chosen': {'input_ids': [chosen], 'labels': [chosen]}}
 
 
 def _encoder():

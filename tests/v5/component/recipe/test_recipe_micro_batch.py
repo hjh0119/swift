@@ -12,6 +12,7 @@ from swift.dev.recipe.rlhf.encoder import PreferenceBatchEncoder
 from swift.dev.recipe.sft.run_sft import _supervised_micro_kwargs
 from swift.dev.recipe.supervised import fit_supervised, run_supervised
 from swift.dev.recipe.utils import plan_supervised_steps, resume_training, rollout_step_budget, training_progress
+from swift.dev.template import KTOSample
 
 
 class Model:
@@ -61,13 +62,51 @@ def state(model=None, max_steps=100):
     return result
 
 
+def _preference_row(chosen, rejected):
+    return {
+        'messages': [{
+            'role': 'assistant',
+            'content': str(chosen)
+        }],
+        'rejected_messages': [{
+            'role': 'assistant',
+            'content': str(rejected)
+        }],
+    }
+
+
+def _paired_encode(sample, intent=None):
+    if isinstance(sample, KTOSample):
+        chosen_sample, rejected_sample = sample.conversation, sample.rejected
+    else:
+        chosen_sample, rejected_sample = sample.chosen, sample.rejected
+    chosen = int(chosen_sample['messages'][-1]['content'])
+    rejected = int(rejected_sample['messages'][-1]['content'])
+    result = {
+        'chosen': {
+            'input_ids': [chosen],
+            'labels': [chosen]
+        },
+        'rejected': {
+            'input_ids': [rejected],
+            'labels': [rejected]
+        },
+    }
+    if isinstance(sample, KTOSample):
+        result['label'] = sample.label
+    return result
+
+
 @pytest.mark.parametrize('preference', [False, True])
 @pytest.mark.parametrize('mode, dp', [('local', 1), ('ray', 2)])
 def test_offline_entry_submits_full_and_short_updates(tmp_path, preference, mode, dp):
     model = Model(dp)
     train_batch_size = 2 * dp
     update_batch_size = train_batch_size * 4
-    rows = [{'input_ids': [index], 'labels': [index]} for index in range(update_batch_size + train_batch_size)]
+    if preference:
+        rows = [_preference_row(index, -index) for index in range(update_batch_size + train_batch_size)]
+    else:
+        rows = [{'input_ids': [index], 'labels': [index]} for index in range(update_batch_size + train_batch_size)]
     batches = [rows[index:index + train_batch_size] for index in range(0, len(rows), train_batch_size)]
     cluster = SimpleNamespace(
         model=model,
@@ -79,13 +118,7 @@ def test_offline_entry_submits_full_and_short_updates(tmp_path, preference, mode
         # supervised's evaluation reads this (whole-batch eval task gate); None = a plain task.
         forward_task=None)
     if preference:
-        template = SimpleNamespace(
-            encode=lambda row: {
-                'chosen_input_ids': row['input_ids'],
-                'chosen_labels': row['labels'],
-                'rejected_input_ids': [-row['input_ids'][0]],
-                'rejected_labels': row['labels'],
-            })
+        template = SimpleNamespace(encode=_paired_encode)
         forward = PreferenceBatchEncoder(model, template, rl_type='dpo')
     else:
         forward = _supervised_micro_kwargs('causal_lm')
@@ -208,6 +241,41 @@ def test_public_resume_restores_update_micro_and_data_positions(tmp_path, ignore
     assert loaded == ([] if ignore_data_skip else [data_position])
 
 
+def test_preference_raw_validation_uses_typed_samples():
+    from datasets import Dataset as HfDataset
+
+    from swift.dev.builder.dataset import _build_split_loader
+    from swift.dev.template import KTOSample, PreferenceSample
+
+    seen = []
+
+    class Template:
+
+        def encode(self, sample, intent=None):
+            seen.append(sample)
+            return {}
+
+    rows = [
+        {**_preference_row(1, -1), 'label': None},
+        {'messages': [{'role': 'assistant', 'content': '2'}], 'rejected_messages': None, 'label': True},
+    ]
+    loader = _build_split_loader(
+        HfDataset.from_list(rows),
+        Template(),
+        DatasetConfig(strict=True, train_dataloader_shuffle=False),
+        TrainConfig(),
+        DistributedConfig(),
+        encode=False,
+        encode_mode='lazy',
+        is_val=False,
+        validate_raw=True,
+    )
+
+    assert [row for batch in loader for row in batch] == list(HfDataset.from_list(rows))
+    assert isinstance(seen[0], PreferenceSample)
+    assert isinstance(seen[1], KTOSample)
+
+
 def test_preference_dispatch_rejects_a_tail_that_would_split_pairs():
     encoder = PreferenceBatchEncoder(Model(2), None, rl_type='dpo', data_parallel_size=2)
     with pytest.raises(ValueError, match='whole chosen/rejected pairs'):
@@ -241,21 +309,23 @@ def test_preference_auxiliary_forwards_use_per_call_micro_batch_size(rl_type, sh
 
     model = Scorer()
     reference = model if shared_reference else Scorer(reference=True)
-    template = SimpleNamespace(
-        encode=lambda row: {
-            'chosen_input_ids': [int(row['messages'][-1]['content']), 99],
-            'chosen_labels': [int(row['messages'][-1]['content']), -100],
-            'rejected_input_ids': [int(row.get('rejected_response', '0')), 99],
-            'rejected_labels': [int(row.get('rejected_response', '0')), -100],
-            'label': True,
-        })
+    template = SimpleNamespace(encode=_paired_encode)
     encoder = PreferenceBatchEncoder(model, template, rl_type=rl_type, reference=reference)
     # KTO needs batch >= 2 for its mismatched KL point and fails loudly on a one-row batch; dpo pairs
     # chosen/rejected within a row, so it exercises the true single-row evaluation step.
     eval_batch_size = 2 if rl_type == 'kto' else 1
     for batch_size in (4, eval_batch_size, 4):  # Training -> evaluation -> training on the same encoder.
         calls.clear()
-        rows = [{'messages': [{'role': 'assistant', 'content': str(i + 1)}]} for i in range(batch_size)]
+        if rl_type == 'kto':
+            rows = [{
+                'messages': [{
+                    'role': 'assistant',
+                    'content': str(i + 1)
+                }],
+                'label': i % 2 == 0,
+            } for i in range(batch_size)]
+        else:
+            rows = [_preference_row(i + 1, -i - 1) for i in range(batch_size)]
         kwargs = encoder(rows, micro_batch_size=batch_size)
         sequence_batch_size = batch_size * (1 if rl_type == 'kto' else 2)
         assert kwargs['micro_batch_size'] == sequence_batch_size

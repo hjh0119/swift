@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 from swift.dev.recipe.base import Recipe
 from swift.dev.recipe.utils import close_driver_preserving_error
+from swift.dev.template import INFER
 from swift.dev.template.conventions import MEDIA_INPUT_KEYS
 from swift.dev.utils.logger import get_logger
 from swift.dev.utils.scoring import collect
@@ -1526,10 +1527,7 @@ def _forward_via_transformers(
 
     task_type = model_config.task_type
     _, processor = load_model_processor(model_config)
-    template = build_template(template_config, processor)
-    # build_template leaves 'train' mode, whose pair encoders read contrastive-only columns; the
-    # inference mode below takes the anchor-only branch a forward pass wants.
-    template.set_mode('transformers')
+    template = build_template(template_config, processor, task_type=task_type)
     model = build_model(model_config, distributed_config, quantize_config=quantize_config)
     if adapters:
         # A trained adapter is loaded from its checkpoint directory rather than built fresh; one that
@@ -1553,7 +1551,7 @@ def _forward_via_transformers(
     for start in range(0, len(rows), batch_size):
         batch = _rows_slice(rows, start, batch_size)
         chunk = [to_trajectory(row, list(row['messages']), template_config) for row in batch]
-        encoded = [template.encode(trajectory) for trajectory in chunk]
+        encoded = [template.encode(trajectory, intent=INFER) for trajectory in chunk]
         outputs = model.forward_only(inputs=encoded, task=task_type, return_logits=True)
         per_row.extend(_per_row_outputs(outputs, len(chunk)))
     if reranker_use_activation and task_type in ('reranker', 'generative_reranker'):
@@ -1588,7 +1586,6 @@ def _decision_via_transformers(
 
     _, processor = load_model_processor(model_config)
     template = build_template(template_config, processor, task_type='decision')
-    template.set_mode('transformers')
     model = build_model(model_config, distributed_config, quantize_config=quantize_config)
     if adapters:
         # A trained adapter is loaded from its checkpoint directory rather than built fresh; one that
@@ -1612,7 +1609,7 @@ def _decision_via_transformers(
     per_row: List[Any] = []
     for start in range(0, len(rows), batch_size):
         batch = _rows_slice(rows, start, batch_size)
-        encoded = [template.encode(row) for row in batch]
+        encoded = [template.encode(row, intent=INFER) for row in batch]
         # compute_loss=False: megatron's default CrossEntropyLoss would crash on the per-question
         # readout (labels=None); the head readout still produces the logits.
         outputs = collect(model.forward_only(inputs=encoded, task='decision', return_logits=True, compute_loss=False))

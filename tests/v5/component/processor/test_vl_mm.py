@@ -52,7 +52,7 @@ def vl():
     _, proc = get_model_processor(VL_MODEL, load_model=False)
     dev = build_template(TemplateConfig(template='qwen2_5_vl', max_length=1024), proc)
     legacy = get_template(proc, template_type='qwen2_5_vl', max_length=1024)
-    legacy.set_mode('train')
+    legacy.mode = 'train'
     return dev, legacy
 
 

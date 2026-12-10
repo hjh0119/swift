@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
 
+from swift.dev.template import TRAIN
+from swift.dev.template.inputs import kto_sample_from_row, preference_sample_from_row
 from swift.dev.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -201,7 +203,8 @@ def _build_split_loader(raw: Any,
             from swift.dev.dataset import LazyLLMDataset
 
             def _validate_raw(row: Dict[str, Any], return_length: bool = False) -> Dict[str, Any]:
-                template.encode(row)
+                sample = kto_sample_from_row(row) if row.get('label') is not None else preference_sample_from_row(row)
+                template.encode(sample, intent=TRAIN)
                 return row
 
             enc = LazyLLMDataset(raw, _validate_raw)
@@ -210,9 +213,7 @@ def _build_split_loader(raw: Any,
             raw,
             template,
             mode=encode_mode,
-            num_proc=dataset_config.dataset_num_proc,
-            strict=dataset_config.strict,
-            data_seed=dataset_config.data_seed)
+            dataset_config=dataset_config)
 
     # cached splits are pre-encoded: merging AFTER encoding avoids re-running the preprocessor
     # (AddLengthPreprocessor would waste it; EncodePreprocessor would corrupt already-tokenized rows)
@@ -387,10 +388,9 @@ def _encode(raw: Any,
             template: Any,
             *,
             mode: Literal['lazy', 'eager', 'stream'],
-            num_proc: int,
-            strict: bool,
+            dataset_config: DatasetConfig,
             materialize: bool = False,
-            data_seed: Optional[int] = None) -> Any:
+            sample_factory: Optional[Callable[[Dict[str, Any]], Any]] = None) -> Any:
     """Encode a raw messages split into trainable samples.
 
     lazy -> LazyLLMDataset (encode at __getitem__); 'split' truncation / an explicit ``materialize``
@@ -398,22 +398,32 @@ def _encode(raw: Any,
     """
     from swift.dev.dataset import EncodePreprocessor, LazyLLMDataset, MeasurePreprocessor
 
+    num_proc = dataset_config.dataset_num_proc
+    strict = dataset_config.strict
+    data_seed = dataset_config.data_seed
     truncation_strategy = getattr(template, 'truncation_strategy', None)
     if truncation_strategy == 'split' and mode != 'eager':
         raise ValueError(f"truncation_strategy='split' requires mode='eager', got mode='{mode}'. "
                          "The 'split' strategy may produce multiple samples per input.")
 
     if mode == 'lazy':
-        return LazyLLMDataset(raw, template.encode)
+        def encode_row(row, return_length=False):
+            sample = sample_factory(row) if sample_factory is not None else row
+            return template.encode(sample, return_length=return_length)
+
+        return LazyLLMDataset(raw, encode_row)
 
     # 'split' emits multiple samples per input; materialize (only the cached-dataset exporter sets it)
     # forces input_ids/labels into the rows. data_seed pins build-time random preprocessing per row.
     preprocessor_kwargs = {} if data_seed is None else {'seed': data_seed}
+    if sample_factory is not None:
+        preprocessor_kwargs['sample_factory'] = sample_factory
     if truncation_strategy == 'split' or materialize:
         preprocessor = EncodePreprocessor(template, **preprocessor_kwargs)
     else:
         preprocessor = MeasurePreprocessor(template, **preprocessor_kwargs)
-    return preprocessor(raw, num_proc=num_proc, strict=strict)
+    return preprocessor(
+        raw, num_proc=num_proc, strict=strict, load_from_cache_file=sample_factory is None)
 
 
 def _pack(dataset: Any,

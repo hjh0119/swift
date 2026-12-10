@@ -163,17 +163,15 @@ class _StubPrivilegedTemplate:
     ``len(response_ids)`` trainable label positions so the alignment check can pass or fail on cue."""
 
     def __init__(self, trainable_positions=3, response_ids=None):
-        self.modes = []
+        self.intents = []
         self.rows = []
         self._trainable = trainable_positions
         # encode_privileged_feature appends the assistant turn carrying the ids; a direct
         # encode_privileged_view call hands the messages alone, so the ids come from here instead.
         self._response_ids = response_ids
 
-    def set_mode(self, mode):
-        self.modes.append(mode)
-
-    def encode(self, row):
+    def encode(self, row, intent=None):
+        self.intents.append(intent)
         self.rows.append(row)
         # The align-check compares each trainable label against the student's response id verbatim,
         # so the trainable tail must BE those ids; truncating to _trainable makes a count mismatch.
@@ -190,12 +188,13 @@ class TestEncodePrivilegedView:
         """The shared response ids encode under a train-mode COPY of the template; the encoded
         feature must expose exactly one trainable position per response id (teacher and student score
         identical tokens)."""
+        from swift.dev.template import TRAIN
         from swift.dev.utils.scoring import encode_privileged_view
 
         template = _StubPrivilegedTemplate(trainable_positions=3, response_ids=[11, 12, 13])
         feature = encode_privileged_view(template, [{'role': 'user', 'content': 'q'}], [11, 12, 13])
         assert feature['labels'] == [-100, -100, 11, 12, 13]
-        assert template.modes == ['train']  # the copy is switched to train; row seen once
+        assert template.intents == [TRAIN]
         assert template.rows[0]['add_eos'] is False  # the assistant turn is exactly response_ids
 
     def test_response_count_mismatch_is_a_hard_error(self):

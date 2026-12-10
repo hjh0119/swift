@@ -3,6 +3,8 @@
 dev shifts labels at encode time and computes no-shift logps -- both must give the same loss."""
 import pytest
 
+from swift.dev.template import TRAIN
+
 MESSAGES = [
     {
         'role': 'user',
@@ -32,13 +34,12 @@ def test_sft_loss_matches_legacy_hf_step1(text_model_path):
 
     # legacy template: aligned labels (no encode-time shift)
     legacy_tpl = get_template(proc, template_type='qwen2_5', max_length=512)
-    legacy_tpl.set_mode('train')
+    legacy_tpl.mode = 'train'
     legacy_feat = legacy_tpl.encode({'messages': MESSAGES})
 
     # dev template: next-token-shifted labels at encode
     dev_tpl = _dev_template(proc, max_length=512)
-    dev_tpl.set_mode('train')
-    dev_feat = dev_tpl.encode({'messages': MESSAGES})
+    dev_feat = dev_tpl.encode({'messages': MESSAGES}, intent=TRAIN)
 
     # input_ids must be identical; only the label convention differs
     assert legacy_feat['input_ids'] == dev_feat['input_ids']
@@ -92,7 +93,6 @@ def test_ga_equivalence_sum_reduction(text_model_path):
 
     _, proc = get_model_processor(model_path, load_model=False)
     tpl = _dev_template(proc, max_length=512)
-    tpl.set_mode('train')
     # Use two samples (may differ in length; sum reduction handles it correctly)
     feats = [
         tpl.encode({
@@ -276,6 +276,7 @@ def test_configure_optimizer_applies_extra_and_optim_args():
     from unittest.mock import MagicMock
 
     from swift.dev.builder.optimizer import configure_optimizer
+    from swift.dev.config import DatasetConfig
     from swift.dev.config import TrainConfig
 
     def _kwargs(**cfg_kw):
@@ -405,6 +406,7 @@ def test_resume_param_trajectory_bit_identical_oddphase(tmp_path, text_model_pat
 
     from swift.dev.builder.dataset import _encode, _identity_collate
     from swift.dev.builder.optimizer import configure_optimizer
+    from swift.dev.config import DatasetConfig
     # Self-contained: drive the offline loop's contract directly on an in-memory dataset so the
     # test doesn't depend on a registered dataset id.
     from swift.dev.loss import configure_loss
@@ -417,7 +419,6 @@ def test_resume_param_trajectory_bit_identical_oddphase(tmp_path, text_model_pat
 
     def make_dl():
         tpl = _dev_template(proc, max_length=256)
-        tpl.set_mode('train')
         raw = HfDataset.from_list([{
             'messages': [{
                 'role': 'user',
@@ -427,7 +428,8 @@ def test_resume_param_trajectory_bit_identical_oddphase(tmp_path, text_model_pat
                 'content': f'Answer number {i} here.'
             }]
         } for i in range(8)])
-        enc = _encode(raw, tpl, mode='lazy', num_proc=1, strict=False)
+        enc = _encode(
+            raw, tpl, mode='lazy', dataset_config=DatasetConfig(dataset_num_proc=1, strict=False))
         # Same loader dev builds in production (build_dataset's _build_split_loader): twinkle's
         # DataLoader, which is resumable by construction (skip_consumed_samples / get_state).
         return TwinkleDataLoader(enc, batch_size=1, collate_fn=_identity_collate, shuffle=False)
@@ -553,6 +555,7 @@ def test_lora_resume_param_trajectory_bit_identical_seed_independent(tmp_path, t
     from swift.dev.builder.adapter import apply_tuner
     from swift.dev.builder.dataset import _encode, _identity_collate
     from swift.dev.builder.optimizer import configure_optimizer
+    from swift.dev.config import DatasetConfig
     from swift.dev.loss import configure_loss
     from swift.dev.model import TransformersModel
     from swift.dev.processor import InputProcessor
@@ -564,7 +567,6 @@ def test_lora_resume_param_trajectory_bit_identical_seed_independent(tmp_path, t
 
     def make_dl():
         tpl = _dev_template(proc, max_length=256)
-        tpl.set_mode('train')
         raw = HfDataset.from_list([{
             'messages': [{
                 'role': 'user',
@@ -574,7 +576,8 @@ def test_lora_resume_param_trajectory_bit_identical_seed_independent(tmp_path, t
                 'content': f'Answer number {i} here.'
             }]
         } for i in range(8)])
-        enc = _encode(raw, tpl, mode='lazy', num_proc=1, strict=False)
+        enc = _encode(
+            raw, tpl, mode='lazy', dataset_config=DatasetConfig(dataset_num_proc=1, strict=False))
         # Same loader dev builds in production (build_dataset's _build_split_loader): twinkle's
         # DataLoader, which is resumable by construction (skip_consumed_samples / get_state).
         return TwinkleDataLoader(enc, batch_size=1, collate_fn=_identity_collate, shuffle=False)

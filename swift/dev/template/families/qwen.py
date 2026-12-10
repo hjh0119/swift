@@ -2221,7 +2221,7 @@ class Qwen3TTSTemplate(Template):
     def _prepare_media_row(row: Dict[str, Any], media: Dict[str, Any]) -> None:
         media['_text_input_ids'] = list(row['input_ids'])
 
-    def data_collator(self, batch: List[Dict[str, Any]], *, padding_to=None) -> Dict[str, Any]:
+    def _data_collator(self, batch: List[Dict[str, Any]], *, padding_to=None) -> Dict[str, Any]:
         """Build the TTS dual-channel batch."""
         self.require_capabilities(TemplateCapability.CUSTOM_COLLATOR)
         item_length = [len(b['input_ids']) + b['tts_audio_codes'].shape[0] for b in batch]
@@ -2300,7 +2300,7 @@ class Qwen3TTSTemplate(Template):
             'tts_audio_codes': row.pop('tts_audio_codes'),
             'tts_ref_mel': row.pop('tts_ref_mel'),
         } for row in batch]
-        return self.data_collator(rows)
+        return self._data_collator(rows)
 
 
 register_template(QwenTemplateMeta(

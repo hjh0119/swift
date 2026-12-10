@@ -119,7 +119,6 @@ def build_preference_objects(
         # 'delete' truncation is realised dataset-side, but a raw read never raises -- so validate at
         # read time and let MapRetryDataset substitute the over-length row (see builder/dataset.py).
         validate_raw=True,
-        template_mode=('kto' if rl_config.rl_type == 'kto' else 'rlhf'),
         auxiliary_groups=(() if ref_remote_group is None else ((ref_remote_group, 1), )),
         forward_task='causal_lm',
         configure_loss=lambda model: configure_rl_loss(model, rl_config),

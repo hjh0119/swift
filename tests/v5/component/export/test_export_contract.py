@@ -361,3 +361,59 @@ def test_force_eager_encoding_for_cached_dataset(base_model):
     configs = _configs(base_model, to_cached_dataset=True)
     _force_eager_encoding_for_cached_dataset(configs)
     assert configs['dataset_config'].lazy_tokenize is False
+
+
+@pytest.mark.parametrize('encode_mode,store_encoded', [('lazy', False), ('eager', False), ('eager', True)])
+@pytest.mark.parametrize('template_mode', ['rlhf', 'kto'])
+def test_cached_dataset_encodes_typed_preference_rows(monkeypatch, tmp_path, encode_mode, store_encoded, template_mode):
+    from datasets import Dataset as HfDataset
+
+    from swift.dev.config import DatasetConfig
+    from swift.dev.recipe.export.cached_dataset import CachedDatasetExporter
+    from swift.dev.template import KTOSample, PreferenceSample
+
+    seen = []
+    stored = []
+
+    class Template:
+        truncation_strategy = 'raise'
+
+        def encode(self, sample, return_length=False):
+            seen.append(sample)
+            chosen = {'input_ids': [1], 'labels': [1], 'length': 1}
+            rejected = {'input_ids': [2], 'labels': [2], 'length': 1}
+            result = {'chosen': chosen, 'rejected': rejected, 'lengths': [1, 1]}
+            if isinstance(sample, KTOSample):
+                result['label'] = sample.label
+            return result
+
+    def write_dataset_store(rows, path, **kwargs):
+        stored.extend(rows)
+        return path
+
+    monkeypatch.setattr('swift.dev.dataset.write_dataset_store', write_dataset_store)
+    row = {
+        'messages': [{'role': 'assistant', 'content': 'chosen'}],
+        'rejected_messages': [{'role': 'assistant', 'content': 'rejected'}],
+        'label': True,
+    }
+    exporter = object.__new__(CachedDatasetExporter)
+    exporter.dataset_config = DatasetConfig(dataset_num_proc=1, strict=True)
+    exporter.template_mode = template_mode
+    exporter.output_dir = str(tmp_path)
+    exporter.store_format = 'jsonl'
+    exporter.store_encoded = store_encoded
+    exporter.store_fields = None
+
+    exporter._encode_and_save(HfDataset.from_list([row]), Template(), encode_mode, 'train')
+
+    expected_type = PreferenceSample if template_mode == 'rlhf' else KTOSample
+    assert len(seen) == 1 and isinstance(seen[0], expected_type)
+    if encode_mode == 'lazy' or store_encoded:
+        assert stored[0]['chosen']['input_ids'] == [1]
+        assert stored[0]['rejected']['input_ids'] == [2]
+        if template_mode == 'kto':
+            assert stored[0]['label'] is True
+    else:
+        assert stored[0]['messages'] == row['messages']
+        assert stored[0]['lengths'] == [1, 1]

@@ -486,7 +486,7 @@ def test_max_pixels_bounds_the_measured_image_grid(tmp_path):
             template.max_pixels = max_pixels
         with torch.device('meta'):
             template.model = get_model_processor(MM_MODEL, model_type=MM_MODEL_TYPE, return_dummy_model=True)[0]
-        template.set_mode('train')
+        template.mode = 'train'
         encoded = template.encode(row)
         grids[max_pixels] = encoded['image_grid_thw']
     assert grids[None] is not None and len(grids[None]) > 0

@@ -46,7 +46,7 @@ def vl_template():
     from swift.template import get_template
     processor = get_model_processor(MODEL, load_model=False, model_type=MODEL_TYPE)[1]
     template = get_template(processor, template_type='qwen3_5', max_length=1024)
-    template.set_mode('train')
+    template.mode = 'train'
     with torch.device('meta'):
         template.model = get_model_processor(MODEL, model_type=MODEL_TYPE, return_dummy_model=True)[0]
     return template

@@ -4,11 +4,38 @@ from __future__ import annotations
 import copy
 import numpy as np
 import torch
-from twinkle.processor import PrivilegedView, encode_privileged_feature, encode_privileged_view
+from twinkle.processor import PrivilegedView
+from twinkle.processor import encode_privileged_feature as _encode_privileged_feature
+from twinkle.processor import encode_privileged_view as _encode_privileged_view
 from twinkle.processor.trajectory import response_positions
+from twinkle.template.contract import TRAIN
 from twinkle.utils import collect  # noqa: F401 -- the recipes import it from here
 from twinkle.utils.rl_tensor_utils import flatten_row_groups
 from typing import Any, Dict, List, Optional, Sequence
+
+
+class _TrainModeTemplate:
+    """Adapt Twinkle's sticky-mode privileged encoder to Swift's explicit-intent API."""
+
+    def __init__(self, template):
+        if template is None:
+            raise ValueError('privileged encoding requires a template.')
+        self.template = template
+
+    def set_mode(self, mode):
+        if mode != 'train':
+            raise ValueError(f'privileged encoding only supports train mode, got {mode!r}')
+
+    def encode(self, row):
+        return self.template.encode(row, intent=TRAIN)
+
+
+def encode_privileged_view(template, messages, response_ids, extra=None):
+    return _encode_privileged_view(_TrainModeTemplate(template), messages, response_ids, extra)
+
+
+def encode_privileged_feature(template, prompt_messages, teacher_prompt, response_ids, extra=None):
+    return _encode_privileged_feature(_TrainModeTemplate(template), prompt_messages, teacher_prompt, response_ids, extra)
 
 
 def copy_inputs(features: Sequence[Any]) -> List[Any]:

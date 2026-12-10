@@ -8,6 +8,8 @@ import shutil
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from swift.dev.processor.template_collator import TemplateCollator
+from swift.dev.template import TRAIN
 from swift.dev.utils.logger import get_logger
 from .base import BaseWeightTransform
 from .mcore_ckpt import load_mcore_dist_checkpoint, load_source_args, save_mcore_dist_checkpoint
@@ -479,8 +481,8 @@ class CheckpointConverter(BaseWeightTransform):
         # One platform-resolved device per rank (GPU/NPU/MPS); the raw load has no device_map
         # default, so the move is stated explicitly on both the HF and mcore sides below.
         compute_device = Platform.get_local_device()
+        collator = TemplateCollator(template)
         test_convert_dtype = self._dtype(self.convert_config.test_convert_dtype) or torch.float32
-        template.set_mode('train')
         mg_model = mg_models[0]
         _test_params_sum(mg_model)
 
@@ -496,8 +498,8 @@ class CheckpointConverter(BaseWeightTransform):
             hf_model.eval()
             if dist.get_world_size() == 1:
                 _test_params_sum(hf_model)
-            inputs = template.encode(_get_examples(test_mm_type), return_length=True)
-            hf_inputs = to_device(template.data_collator([inputs]), compute_device)
+            inputs = template.encode(_get_examples(test_mm_type), intent=TRAIN, return_length=True)
+            hf_inputs = to_device(collator.collate([inputs]), compute_device)
             HfConfigFactory.set_config_attr(hf_model.config, 'use_cache', False)
             ignore_modules = _precision_ignore_modules(processor, is_multimodal)
             hf_modules = _find_modules(hf_model, ignore_modules=ignore_modules)
@@ -509,7 +511,7 @@ class CheckpointConverter(BaseWeightTransform):
             hf_model.to('cpu')
 
         template.use_megatron = True
-        inputs = template.encode(_get_examples(test_mm_type), return_length=True)
+        inputs = template.encode(_get_examples(test_mm_type), intent=TRAIN, return_length=True)
         mesh = strategy.device_mesh
         tp_size = mesh.tp_world_size or 1
         cp_size = mesh.cp_world_size or 1
@@ -517,7 +519,7 @@ class CheckpointConverter(BaseWeightTransform):
             self.distributed_config.cp_partition_mode if self.distributed_config is not None else 'zigzag')
         from swift.dev.processor.base import get_sequence_padding_to
         mg_inputs = to_device(
-            template.data_collator([inputs],
+            collator.collate([inputs],
                                    padding_to=get_sequence_padding_to(
                                        tp_size,
                                        bool(getattr(mesh, 'sequence_parallel', False)),

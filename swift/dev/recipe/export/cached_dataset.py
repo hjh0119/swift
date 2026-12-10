@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 from swift.dev.recipe.artifacts import DatasetArtifact
 from swift.dev.recipe.base import Recipe
+from swift.dev.template.inputs import kto_sample_from_row, preference_sample_from_row
 from swift.dev.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -79,9 +80,6 @@ class CachedDatasetExporter(Recipe):
         # (legacy instead builds a meta-device model to satisfy SwiftSft's __init__).
         _, processor = load_model_processor(self.model_config)
         template = build_template(self.template_config, processor)
-        # build_template fixes the mode to 'train'; override it so an rlhf/kto cache encodes with
-        # the right structure. Without this, --template_mode parsed but changed nothing.
-        template.set_mode(self.template_mode)
         return template
 
     def _guard_multimodal(self, template) -> None:
@@ -139,16 +137,21 @@ class CachedDatasetExporter(Recipe):
         from swift.dev.dataset import write_dataset_store
         from swift.dev.dataset.storage import store_path
 
+        sample_factory = None
+        if self.template_mode == 'rlhf':
+            sample_factory = preference_sample_from_row
+        elif self.template_mode == 'kto':
+            sample_factory = kto_sample_from_row
+
         if raw is None:
             return None
         enc = _encode(
             raw,
             template,
             mode=encode_mode,
-            num_proc=self.dataset_config.dataset_num_proc,
-            strict=self.dataset_config.strict,
+            dataset_config=self.dataset_config,
             materialize=self.store_encoded,
-            data_seed=self.dataset_config.data_seed)
+            sample_factory=sample_factory)
         path = store_path(os.path.join(self.output_dir, name), self.store_format)
         write_dataset_store(enc, path, backend=self.store_format, fields=self.store_fields)
         logger.info(f'cached_dataset: `{path}` ({len(enc)} rows)')

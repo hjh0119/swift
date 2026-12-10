@@ -142,7 +142,6 @@ def test_quant_n_samples_truncates_the_calibration_set(tmp_path, tiny_base):
     dataset_path = TinyData.sft(tmp_path / 'calib.jsonl', n=4)
     _, processor = load_model_processor(ModelConfig(model=tiny_base, model_type='qwen2'))
     template = build_template(TemplateConfig(template='qwen2_5'), processor)
-    template.set_mode('train')
 
     blocks = ModelQuantizer._build_calib_data(
         'gptq', template, DatasetConfig(dataset=[dataset_path]), max_length=16, n_samples=1, is_multimodal=False)
@@ -187,7 +186,6 @@ def test_export_cached_dataset_roundtrip(tmp_path, tiny_base):
 
     _, processor = load_model_processor(ModelConfig(model=tiny_base, model_type='qwen2'))
     template = build_template(TemplateConfig(template='qwen2_5'), processor)
-    template.set_mode('train')
     rows = [json.loads(line) for line in open(dataset_path)]
     expected = [template.encode(row) for row in rows]
     got = [dict(cached[i]) for i in range(cached.num_rows)]
