@@ -350,6 +350,7 @@ def build_policy_objects(
             megatron_config=configs.megatron,
             moe_config=configs.moe,
             train_config=configs.train,
+            enable_router_replay=rl.router_replay_mode != 'disabled',
         )
     privileged = PrivilegedView(template=template, remote_group=worker_group) if teacher_prompt else None
     teacher = build_teacher_cluster(
