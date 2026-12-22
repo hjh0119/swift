@@ -300,7 +300,9 @@ def preference_sample_from_row(row: Union[Dict[str, Any], TemplateInputs]) -> Pr
     } if isinstance(row, TemplateInputs) else TemplateInputs._split_inputs(row))
     if inputs.get('rejected') is None:
         raise ValueError('paired preference data requires a rejected conversation.')
-    chosen = inputs['chosen']
+    chosen = inputs.get('chosen')
+    if chosen is None:
+        raise ValueError('preference data requires a chosen conversation.')
     rejected = inputs['rejected']
     chosen = {**(chosen.get('extra_kwargs') or {}), **chosen}
     rejected = {**(rejected.get('extra_kwargs') or {}), **rejected}
@@ -320,7 +322,9 @@ def kto_sample_from_row(row: Union[Dict[str, Any], TemplateInputs]) -> KTOSample
         name: asdict(getattr(row, name))
         for name in ('chosen', 'rejected') if getattr(row, name) is not None
     } if isinstance(row, TemplateInputs) else TemplateInputs._split_inputs(row))
-    conversation = inputs['chosen']
+    conversation = inputs.get('chosen')
+    if conversation is None:
+        raise ValueError('KTO data requires a conversation.')
     if conversation.get('label') is None:
         raise ValueError('KTO data requires a boolean label.')
     conversation = {**(conversation.get('extra_kwargs') or {}), **conversation}

@@ -24,7 +24,6 @@ def build_offline_objects(
         output_dir: str = 'output',
         encode: bool = True,
         validate_raw: bool = False,
-        template_mode: Optional[str] = None,
         auxiliary_groups: Sequence[tuple[str, int]] = (),
         forward_task: Optional[str] = None,
 ) -> OfflineResources:
@@ -82,7 +81,6 @@ def build_offline_objects(
         configs,
         task_type=task_type,
         output_dir=output_dir,
-        mode=template_mode,
     )
     dataloader, eval_dataloader = build_dataset(
         configs.dataset,

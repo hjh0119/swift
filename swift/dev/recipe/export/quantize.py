@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from swift.dev.template import TRAIN
 from swift.dev.utils.logger import get_logger
 from .base import BaseWeightTransform
 
@@ -223,7 +224,6 @@ class ModelQuantizer(BaseWeightTransform):
             kwargs['device_map'] = 'auto'
         model, processor = load_model_processor(self.model_config, load_model=True, **kwargs)
         template = build_template(self.template_config, processor)
-        template.set_mode('train')
         if quant_method == 'awq':
             # autoawq nests the real transformers module; the template's own forward hooks need it.
             template.model = model.model
@@ -316,7 +316,7 @@ class ModelQuantizer(BaseWeightTransform):
         with torch.inference_mode():
             for data in dataset:
                 try:
-                    inputs = template.encode(data)
+                    inputs = template.encode(data, intent=TRAIN)
                 except MaxLengthError:
                     # Over-length rows are skipped rather than truncated: a clipped sample would
                     # bias the activation statistics toward prompt-only content.

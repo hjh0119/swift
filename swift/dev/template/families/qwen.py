@@ -1261,7 +1261,7 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             context_list += turn
             context_types += [ContextType.OTHER] * len(turn)
 
-        synthetic: List[Dict[str, Any]] = []
+        rounds = []
         answer_len = 0
         for message in messages:
             if message['role'] != 'assistant':
@@ -1271,7 +1271,7 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             head, tail = message.pop('_head'), message.pop('_tail')
             context_list += head
             context_types += [ContextType.OTHER] * len(head)
-            synthetic += [{'role': 'user', 'content': ''}, message]
+            rounds.append(([{'role': 'user', 'content': ''}], message))
             context_list.append(message['content'])
             context_types.append(ContextType.RESPONSE)
             context_list += tail
@@ -1284,7 +1284,7 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             context_types += [ContextType.OTHER] * len(opener)
             answer_len = 0
 
-        context_list, loss_scale_list = self.loss_scale(context_list, context_types, synthetic, **inputs.extra_kwargs)
+        context_list, loss_scale_list = self.loss_scale(context_list, context_types, rounds, **inputs.extra_kwargs)
         return context_list, loss_scale_list, answer_len
 
     def replace_tag(self, media_type, index, inputs):
@@ -2228,7 +2228,7 @@ class Qwen3TTSTemplate(Template):
     def _prepare_media_row(row: Dict[str, Any], media: Dict[str, Any]) -> None:
         media['_text_input_ids'] = list(row['input_ids'])
 
-    def data_collator(self, batch: List[Dict[str, Any]], *, padding_to=None) -> Dict[str, Any]:
+    def _data_collator(self, batch: List[Dict[str, Any]], *, padding_to=None) -> Dict[str, Any]:
         """Build the TTS dual-channel batch."""
         self.require_capabilities(TemplateCapability.CUSTOM_COLLATOR)
         item_length = [len(b['input_ids']) + b['tts_audio_codes'].shape[0] for b in batch]
@@ -2307,7 +2307,7 @@ class Qwen3TTSTemplate(Template):
             'tts_audio_codes': row.pop('tts_audio_codes'),
             'tts_ref_mel': row.pop('tts_ref_mel'),
         } for row in batch]
-        return self.data_collator(rows)
+        return self._data_collator(rows)
 
 
 register_template(QwenTemplateMeta(

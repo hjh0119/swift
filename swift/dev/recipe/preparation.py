@@ -24,7 +24,6 @@ def prepare_template(
     *,
     task_type: Optional[str],
     output_dir: str,
-    mode: Optional[str] = None,
 ) -> tuple[ModelProcessor, Template]:
     """Load the encoding side once and persist the run's resolved template metadata."""
     from swift.dev.builder import build_template, load_model_processor
@@ -34,8 +33,6 @@ def prepare_template(
     template = build_template(configs.template, processor, **({'task_type': task_type} if task_type else {}))
     # Megatron training needs the 2d-mask/packing collator path; templates gate packing on this flag.
     template.use_megatron = configs.distributed.is_megatron
-    if mode is not None:
-        template.set_mode(mode)
     write_ckpt_args_json(
         output_dir,
         processor,

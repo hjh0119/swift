@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from swift.dev.builder.template import build_template
 from swift.dev.config import TemplateConfig
-from swift.dev.template import TRAIN
+from swift.dev.template import INFER, TRAIN
 from swift.dev.template.agent import agent_template_map
 from swift.dev.template.register import get_template as _get_template
 from tests.v5.component.processor.test_chat_template_parity import REPRESENTATIVES, _render_official
@@ -102,7 +102,6 @@ def test_qwen_followup_boundaries_and_labels(strategy, n_tools, n_users):
         preserve_thinking=True,
         add_non_thinking_prefix=False,
     )
-    template.set_mode('train')
     data = _qwen_data(n_tools, n_users)
     original = copy.deepcopy(data)
     encoded = template.encode(data)
@@ -126,7 +125,6 @@ def test_qwen_followup_boundaries_and_labels(strategy, n_tools, n_users):
 def test_qwen_literal_placeholders_and_structured_calls():
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='qwen3_5', is_binary_loss_scale=False)
-    template.set_mode('train')
     data = _qwen_data()
     data['messages'][-2]['content'] = '{{QUERY}} {{RESPONSE}} {{ROUND0}}'
     data['messages'][-1]['loss_scale'] = 0.4
@@ -173,7 +171,6 @@ def test_placeholder_literals_in_a_user_turn_survive_verbatim():
     slot at a time would rescan injected content and corrupt a literal '{{RESPONSE}}')."""
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='qwen3_5')
-    template.set_mode('train')
     literal = '{{QUERY}} {{RESPONSE}} {{SYSTEM}} {{ROUND0}} {{ROUND1}}'
     data = {'messages': [{'role': 'user', 'content': literal}, {'role': 'assistant', 'content': 'answer'}]}
     text = tokenizer.decode(template.encode(data)['input_ids'])
@@ -183,10 +180,9 @@ def test_placeholder_literals_in_a_user_turn_survive_verbatim():
 def test_qwen_inference_after_user_followup():
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='qwen3_5', enable_thinking=True)
-    template.set_mode('transformers')
     data = _qwen_data(n_tools=2, n_users=2)
     data['messages'].pop()
-    encoded = template.encode(data)
+    encoded = template.encode(data, intent=INFER)
     text = tokenizer.decode(encoded['input_ids'])
     assert text.endswith('followup_1<|im_end|>\n<|im_start|>assistant\n<think>\n')
     assert text.count('<|im_start|>assistant\n') == 2
@@ -196,7 +192,6 @@ def test_qwen_inference_after_user_followup():
 def test_hermes_followup_byte_match():
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='qwen2_5', agent_template='hermes')
-    template.set_mode('train')
     call = '<tool_call>\n{"name": "weather", "arguments": {}}\n</tool_call>'
     data = {
         'messages': [
@@ -368,7 +363,6 @@ def test_hunyuan_native_tool_call_messages_render_like_the_serialized_form(strat
 def test_deepseek_followup_boundaries(strategy):
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='deepseek_v3_1', loss_scale=strategy, enable_thinking=False)
-    template.set_mode('train')
     call = ('<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>weather<｜tool▁sep｜>{}'
             '<｜tool▁call▁end｜><｜tool▁calls▁end｜>')
     messages = [{'role': 'user', 'content': 'question'}, {'role': 'assistant', 'content': call}]
@@ -396,7 +390,6 @@ def test_youtu_followup_boundaries(strategy):
         preserve_thinking=True,
         add_non_thinking_prefix=False,
     )
-    template.set_mode('train')
     call = '<tool_call>{"name":"lookup","arguments":{}}</tool_call>'
     messages = [{'role': 'user', 'content': 'question'}, {'role': 'assistant', 'content': call}]
     messages += [{'role': 'tool', 'content': f'result{i}'} for i in range(2)]
@@ -416,7 +409,6 @@ def test_youtu_followup_boundaries(strategy):
 def test_react_followup_keeps_single_observation(agent):
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='qwen2_5', agent_template=agent)
-    template.set_mode('train')
     keyword = agent_template_map[agent].keyword
     action = f'{keyword.action} lookup\n{keyword.action_input} {{"q": "x"}}'
     data = {
@@ -479,7 +471,6 @@ def _native_call(template):
 def test_native_families_accept_followup(agent, template_type, mode):
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type=template_type, agent_template=agent)
-    template.set_mode(mode)
     data = {
         'messages': [
             {
@@ -506,7 +497,7 @@ def test_native_families_accept_followup(agent, template_type, mode):
     }
     if mode != 'train':
         data['messages'].pop()
-    encoded = template.encode(data)
+    encoded = template.encode(data, intent=TRAIN if mode == 'train' else INFER)
     text = tokenizer.decode(encoded['input_ids'])
     assert 'OBS' in text and 'follow' in text
     if mode == 'train':
@@ -521,7 +512,6 @@ def test_native_families_accept_followup(agent, template_type, mode):
 def test_every_user_turn_is_closed(agent, template_type, n_users):
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type=template_type, agent_template=agent)
-    template.set_mode('train')
     messages = [
         {
             'role': 'user',
@@ -550,7 +540,6 @@ def test_every_user_turn_is_closed(agent, template_type, n_users):
 def test_multiple_tool_followup_rounds(agent, template_type):
     tokenizer = _make_tokenizer(glm=agent == 'glm4_5')
     template = get_template(tokenizer, template_type=template_type, agent_template=agent)
-    template.set_mode('train')
     call = _native_call(template)
     messages = []
     for i in range(2):
@@ -588,7 +577,6 @@ def test_multiple_tool_followup_rounds(agent, template_type):
 def test_non_chat_user_followup_requires_chat_template():
     tokenizer = _make_tokenizer()
     template = get_template(tokenizer, template_type='qwen3_5', agent_template='qwen3_5', use_chat_template=False)
-    template.set_mode('train')
     data = _qwen_data()
     with pytest.raises(ValueError, match='use_chat_template'):
         template.encode(data)

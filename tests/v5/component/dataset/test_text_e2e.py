@@ -55,7 +55,7 @@ def processor():
 def build_template(processor, max_length=8192):
     from swift.template import get_template
     template = get_template(processor, template_type='qwen2_5', max_length=max_length)
-    template.set_mode('train')
+    template.mode = 'train'
     return template
 
 

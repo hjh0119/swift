@@ -6,9 +6,10 @@ from typing import Any, Dict, List
 from ..agent.tml import END, END_SAMPLING, MODEL_HEADER, SYSTEM_HEADER, TOOL_HEADER, normalize_inkling_tool_arguments
 from ..base import Template
 from ..inputs import StdTemplateInputs
+from ..loss_scale.frame import Frame
 from ..meta import TemplateMeta
 from ..register import register_template
-from ..utils import Context, ContextType
+from ..utils import ContextType
 
 IMAGE_TOKEN = '<|unused_200054|>'
 USER_HEADER = '<|message_user|>'
@@ -28,6 +29,8 @@ class Inkling2LoopTemplate(Template):
     # Only the Megatron path packs; the HF path is rejected below because eager attention takes a 4D mask.
     support_padding_free = True
     placeholder_tokens = [IMAGE_TOKEN]
+
+    frame_template = True
 
     def _preprocess_inputs(self, inputs):
         if inputs.audios or inputs.videos:
@@ -131,14 +134,25 @@ class Inkling2LoopTemplate(Template):
         return frames
 
     def _assistant_frame(self, message):
-        """Render the assistant frames; raw response ids go in through `TOKEN_PLACEHOLDER`."""
+        """Render assistant frames with their protocol type; raw ids use TOKEN_PLACEHOLDER."""
         header = MODEL_HEADER + (message.get('name') or '')
-        parts = []
-        # `reasoning_content` renders as its own frame (same place as the official template).
-        reasoning = message.get('reasoning_content')
-        if isinstance(reasoning, str) and reasoning:
-            parts.append(f'{header}<|content_thinking|>{reasoning}{END}')
+        frames = []
         content = message.get('content')
+        reasoning = message.get('reasoning_content')
+        inline_thinking = False
+        if reasoning is None and isinstance(content, str):
+            open_marker, close = self._thinking_marks()
+            if content.startswith(open_marker) and close in content:
+                prefix, _, content = content.partition(close)
+                reasoning = prefix[len(open_marker):]
+                inline_thinking = True
+                frames.append((f'{header}<|content_text|>', 'text_opener', False))
+        if isinstance(reasoning, str) and reasoning:
+            is_empty = not reasoning.strip()
+            opener = f'{header}<|content_text|>' if inline_thinking else f'{header}<|content_thinking|>'
+            frames.append((open_marker if inline_thinking else opener, 'thinking_opener', is_empty))
+            frames.append((reasoning, 'thinking', is_empty))
+            frames.append((close if inline_thinking else END, 'thinking_end', is_empty))
         token_ids = token_scales = None
         if isinstance(content, list) and content and isinstance(content[0], int):
             token_ids = content
@@ -149,10 +163,13 @@ class Inkling2LoopTemplate(Template):
         if token_ids is not None:
             # The ids are the model's own output: they already carry the stop token, so no
             # synthesized frame terminator (appending one would break logprob alignment).
-            parts.append(f'{header}<|content_text|>')
-            parts.append(TOKEN_PLACEHOLDER)
+            frames.append((f'{header}<|content_text|>', 'text_opener', False))
+            frames.append((TOKEN_PLACEHOLDER, 'response', False))
         elif isinstance(content, str) and content:
-            parts.append(f'{header}<|content_text|>{content}{END}')
+            if not inline_thinking:
+                frames.append((f'{header}<|content_text|>', 'text_opener', False))
+            frames.append((content, 'response', False))
+            frames.append((END, 'text_end', False))
         tool_calls = message.get('tool_calls') or []
         if tool_calls:
             agent = self.agent_template
@@ -161,10 +178,10 @@ class Inkling2LoopTemplate(Template):
                 function = call.get('function', call)
                 payload = {'name': function['name'], 'arguments': function.get('arguments') or {}}
                 calls.append({'role': 'tool_call', 'content': json.dumps(payload, ensure_ascii=False)})
-            parts.append(agent._format_tool_calls(calls))
+            frames.append((agent._format_tool_calls(calls), 'tool_call', False))
         elif token_ids is None:
-            parts.append(END_SAMPLING)
-        return parts, token_ids, token_scales
+            frames.append((END_SAMPLING, 'end', False))
+        return frames, token_ids, token_scales
 
     def _query_frames(self, message):
         role = message['role']
@@ -206,13 +223,22 @@ class Inkling2LoopTemplate(Template):
             self._add_default_tags(tagged)
             source = tagged.messages
         messages = self._normalize(source)
-        contexts: List[Context] = []
-        types: List[ContextType] = []
+        rendered_frames: list[Frame] = []
+        text_parts: list[str] = []
 
-        def add(text, context_type=ContextType.OTHER):
+        def add(text, context_type=ContextType.OTHER, round_idx=None, frame_type=None, is_empty=False, message=None):
             if text:
-                contexts.append(text)
-                types.append(context_type)
+                rendered_frames.append(
+                    Frame(
+                        content=text,
+                        context_type=context_type,
+                        round_idx=round_idx,
+                        frame_type=frame_type,
+                        is_empty=is_empty,
+                        loss=message.get('loss') if message else None,
+                        loss_scale=message.get('loss_scale') if message else None,
+                    ))
+                text_parts.append(TOKEN_PLACEHOLDER if isinstance(text, dict) else text)
 
         add(self._tool_declare(inputs))
         # This custom encode bypasses `_get_system`, so apply the CLI --system fallback here.
@@ -220,48 +246,26 @@ class Inkling2LoopTemplate(Template):
         if system is not None:
             add(f'{SYSTEM_HEADER}<|content_text|>{system}{END}')
         add(f'{SYSTEM_HEADER}<|content_text|>Thinking effort level: {self._effort(inputs)}{END}')
-        # One RESPONSE context per assistant turn (dev loss_scale pairs strictly): a rendered
-        # frame string, or [header, token block] whose dict expands to per-token weights.
-        synthetic: List[Dict[str, Any]] = []
-        query_message = None
+        # One round per assistant turn; each protocol frame stays a separate supervised span.
+        round_idx = 0
         for message in messages:
             if message['role'] != 'assistant':
-                query_message = message
                 for frame in self._query_frames(message):
                     add(frame)
                 continue
-            parts, token_ids, token_scales = self._assistant_frame(message)
-            if token_ids is None:
-                response: Context = ''.join(parts)
-            else:
-                body: Dict[str, Any] = {'token_ids': list(token_ids)}
-                if token_scales is not None:
-                    body['loss_scale'] = token_scales
-                response = [parts[0], body]
-            synthetic += [{
-                'role': query_message['role'] if query_message else 'user',
-                'content': self._message_text(query_message)
-            }, {
-                'role': 'assistant',
-                'content': response,
-                'loss': message.get('loss'),
-                'loss_scale': message.get('loss_scale'),
-            }]
-            contexts.append(response)
-            types.append(ContextType.RESPONSE)
-        inputs.extra_kwargs['_inkling_text'] = ''.join(
-            context if isinstance(context, str) else context[0] + TOKEN_PLACEHOLDER for context in contexts)
-        contexts, scales = self.loss_scale(contexts, types, synthetic, **inputs.extra_kwargs)
+            assistant_frames, token_ids, token_scales = self._assistant_frame(message)
+            for text, frame_type, is_empty in assistant_frames:
+                if text == TOKEN_PLACEHOLDER:
+                    body: dict[str, Any] = {'token_ids': list(token_ids)}
+                    if token_scales is not None:
+                        body['loss_scale'] = token_scales
+                    add(body, ContextType.RESPONSE, round_idx, frame_type, is_empty, message)
+                else:
+                    add(text, ContextType.RESPONSE, round_idx, frame_type, is_empty, message)
+            round_idx += 1
+        inputs.extra_kwargs['_inkling_text'] = ''.join(text_parts)
+        contexts, scales = self.loss_scale(rendered_frames)
         return contexts, scales, 0
-
-    @staticmethod
-    def _message_text(message):
-        if message is None:
-            return ''
-        content = message.get('content')
-        if isinstance(content, list):
-            return ''.join(part.get('text', '') if isinstance(part, dict) else str(part) for part in content)
-        return content or ''
 
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = Template._encode(self, inputs)
